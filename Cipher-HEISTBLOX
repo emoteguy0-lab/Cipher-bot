@@ -1,0 +1,928 @@
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local RunService = game:GetService("RunService")
+local Workspace = game:GetService("Workspace")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local TweenService = game:GetService("TweenService")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+local Mouse = LocalPlayer:GetMouse()
+
+local function safeGenv()
+    local ok, g = pcall(function() return getgenv() end)
+    if ok and type(g) == "table" then return g end
+    return {}
+end
+local genv = safeGenv()
+
+local hookmetamethod = hookmetamethod or rawget(genv, "hookmetamethod")
+local checkcaller = checkcaller or rawget(genv, "checkcaller")
+local getnamecallmethod = getnamecallmethod or rawget(genv, "getnamecallmethod")
+local getcallingscript = getcallingscript or rawget(genv, "getcallingscript")
+local newcclosure = newcclosure or function(f) return f end
+
+if _G.CipherConnections then
+    for _, c in ipairs(_G.CipherConnections) do pcall(function() c:Disconnect() end) end
+end
+_G.CipherConnections = {}
+
+local function SafeConnect(event, func)
+    local c = event:Connect(func)
+    table.insert(_G.CipherConnections, c)
+    return c
+end
+
+RunService:UnbindFromRenderStep("CipherAim")
+
+local oldGui = PlayerGui:FindFirstChild("CipherMenu")
+if oldGui then oldGui:Destroy() end
+
+local Theme = {
+    Bg = Color3.fromRGB(10, 10, 14),
+    Panel = Color3.fromRGB(18, 18, 24),
+    Header = Color3.fromRGB(26, 26, 35),
+    Border = Color3.fromRGB(220, 40, 60),
+    BorderDim = Color3.fromRGB(80, 20, 30),
+    Accent = Color3.fromRGB(255, 60, 80),
+    Text = Color3.fromRGB(240, 240, 245),
+    TextDim = Color3.fromRGB(160, 160, 170),
+    OnBg = Color3.fromRGB(50, 15, 25),
+    OffBg = Color3.fromRGB(25, 25, 30),
+    Font = Enum.Font.GothamBold,
+    FontMono = Enum.Font.Code,
+}
+
+local Config = {
+    -- Aim assist: a magnet pull toward the nearest target's head, only once your crosshair is
+    -- already within PullRadius of it on screen, scaled down the further out it is. It never
+    -- snaps straight to the head the way the old full aimbot did.
+    AimAssist = false,
+    FOVSize = 120,      -- outer detection radius (px): targets outside this are ignored entirely
+    PullRadius = 45,     -- inner radius (px): the magnet only pulls once the target is this close to your crosshair
+    AssistStrength = 0.35, -- 0..1, max pull at the very center of PullRadius
+    Smoothness = 14,      -- how fast the pull catches up per second
+
+    SilentAim = false,
+    Wallcheck = true,
+
+    Hitbox = false,
+    HitboxSize = 5,
+
+    AutoTask = false,
+    TaskDelay = 4,
+
+    ESP_Master = true,
+    ESP = {Civilian = false, Police = true, Criminal = true}, -- which roles are shown
+    ESPFeatures = {Highlight = true, Nametag = true, Box = true, HeadDot = true}, -- which elements are drawn
+    FOV = true,
+}
+
+-- State shared with the metamethod hooks. The hooks install once per game session and read this
+-- table, so a re-run of the script updates what they see instead of stacking new hooks.
+local Shared = genv.CipherShared
+if type(Shared) ~= "table" then
+    Shared = {}
+    genv.CipherShared = Shared
+end
+Shared.Config = Config
+Shared.Target = nil
+
+local RoleColors = {
+    Civilian = Color3.fromRGB(255, 255, 255),
+    Police = Color3.fromRGB(50, 140, 255),
+    Criminal = Color3.fromRGB(255, 65, 65),
+}
+
+local OppositeRoles = {Police = "Criminal", Criminal = "Police"}
+local RenderedPlayers = {}
+local Hitboxes = {}
+local isRightClickDown = false
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "CipherMenu"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.IgnoreGuiInset = true
+ScreenGui.DisplayOrder = 999999
+ScreenGui.Parent = PlayerGui
+
+-- FOV CIRCLE (Created early to prevent nil errors). Outer ring = detection FOV, inner ring = pull radius.
+local FOVCircle = Instance.new("Frame")
+FOVCircle.Name = "FOVCircle"
+FOVCircle.AnchorPoint = Vector2.new(0.5, 0.5)
+FOVCircle.Position = UDim2.fromScale(0.5, 0.5)
+FOVCircle.Size = UDim2.fromOffset(240, 240)
+FOVCircle.BackgroundTransparency = 1
+FOVCircle.ZIndex = 2
+FOVCircle.Parent = ScreenGui
+local FOVCorner = Instance.new("UICorner")
+FOVCorner.CornerRadius = UDim.new(1, 0)
+FOVCorner.Parent = FOVCircle
+local FOVStroke = Instance.new("UIStroke")
+FOVStroke.Color = Theme.Accent
+FOVStroke.Thickness = 1.5
+FOVStroke.Transparency = 0.2
+FOVStroke.Parent = FOVCircle
+
+local PullCircle = Instance.new("Frame")
+PullCircle.Name = "PullCircle"
+PullCircle.AnchorPoint = Vector2.new(0.5, 0.5)
+PullCircle.Position = UDim2.fromScale(0.5, 0.5)
+PullCircle.Size = UDim2.fromOffset(90, 90)
+PullCircle.BackgroundTransparency = 1
+PullCircle.ZIndex = 2
+PullCircle.Parent = ScreenGui
+local PullCorner = Instance.new("UICorner")
+PullCorner.CornerRadius = UDim.new(1, 0)
+PullCorner.Parent = PullCircle
+local PullStroke = Instance.new("UIStroke")
+PullStroke.Color = Color3.fromRGB(255, 200, 80)
+PullStroke.Thickness = 1
+PullStroke.Transparency = 0.4
+PullStroke.Parent = PullCircle
+
+local function Create(class, props, parent)
+    local inst = Instance.new(class)
+    for k, v in pairs(props) do
+        inst[k] = v
+    end
+    if parent then inst.Parent = parent end
+    return inst
+end
+
+-- Background Grid / Rain Effect
+local RainFrame = Create("Frame", {Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, ZIndex = 1, Active = false}, ScreenGui)
+for i = 0, 100 do
+    Create("Frame", {
+        Size = UDim2.new(1, 0, 0, 1),
+        Position = UDim2.fromOffset(0, i * 8),
+        BackgroundColor3 = Theme.Border,
+        BackgroundTransparency = 0.95,
+        BorderSizePixel = 0,
+        ZIndex = 1,
+    }, RainFrame)
+end
+
+-- Main Frame
+local Main = Create("Frame", {
+    Size = UDim2.fromOffset(320, 560),
+    Position = UDim2.new(0.5, -160, 0.5, -280),
+    BackgroundColor3 = Theme.Bg,
+    BorderSizePixel = 0,
+    Active = true,
+    Visible = true,
+    ZIndex = 10,
+}, ScreenGui)
+Create("UICorner", {CornerRadius = UDim.new(0, 8)}, Main)
+Create("UIStroke", {Color = Theme.Border, Thickness = 1.5, Transparency = 0.3}, Main)
+
+-- Glow Underlay
+local Glow = Create("Frame", {
+    Size = UDim2.new(1, 12, 1, 12),
+    Position = UDim2.fromOffset(-6, -6),
+    BackgroundColor3 = Theme.Border,
+    BackgroundTransparency = 0.85,
+    BorderSizePixel = 0,
+    ZIndex = 9,
+}, Main)
+Create("UICorner", {CornerRadius = UDim.new(0, 12)}, Glow)
+
+-- Top Bar
+local Header = Create("Frame", {
+    Size = UDim2.new(1, 0, 0, 50),
+    BackgroundColor3 = Theme.Header,
+    BorderSizePixel = 0,
+    Active = true,
+    ZIndex = 11,
+}, Main)
+Create("UICorner", {CornerRadius = UDim.new(0, 8)}, Header)
+Create("Frame", {
+    Size = UDim2.new(1, 0, 0, 2),
+    Position = UDim2.new(0, 0, 1, -2),
+    BackgroundColor3 = Theme.Border,
+    BorderSizePixel = 0,
+    ZIndex = 12,
+}, Header)
+
+Create("TextLabel", {
+    Size = UDim2.new(1, -100, 1, 0),
+    Position = UDim2.fromOffset(15, 0),
+    BackgroundTransparency = 1,
+    Text = "CIPHER",
+    TextColor3 = Theme.Text,
+    TextSize = 18,
+    Font = Theme.Font,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    ZIndex = 13,
+}, Header)
+
+Create("TextLabel", {
+    Size = UDim2.fromOffset(80, 20),
+    Position = UDim2.new(0, 90, 0.5, -10),
+    BackgroundTransparency = 1,
+    Text = "v0.4",
+    TextColor3 = Theme.Accent,
+    TextSize = 12,
+    Font = Theme.FontMono,
+    TextXAlignment = Enum.TextXAlignment.Left,
+    ZIndex = 13,
+}, Header)
+
+local CloseBtn = Create("TextButton", {
+    Size = UDim2.fromOffset(30, 30),
+    Position = UDim2.new(1, -40, 0.5, -15),
+    BackgroundColor3 = Theme.OffBg,
+    Text = "X",
+    TextColor3 = Theme.Border,
+    Font = Theme.Font,
+    TextSize = 14,
+    AutoButtonColor = false,
+    ZIndex = 14,
+}, Header)
+Create("UICorner", {CornerRadius = UDim.new(0, 4)}, CloseBtn)
+SafeConnect(CloseBtn.MouseEnter, function() TweenService:Create(CloseBtn, TweenInfo.new(0.2), {BackgroundColor3 = Theme.Border, TextColor3 = Theme.Bg}):Play() end)
+SafeConnect(CloseBtn.MouseLeave, function() TweenService:Create(CloseBtn, TweenInfo.new(0.2), {BackgroundColor3 = Theme.OffBg, TextColor3 = Theme.Border}):Play() end)
+SafeConnect(CloseBtn.Activated, function() Main.Visible = false end)
+
+-- Mobile Toggle
+local MobileToggle = Create("TextButton", {
+    Size = UDim2.fromOffset(120, 40),
+    Position = UDim2.new(1, -140, 0, 20),
+    BackgroundColor3 = Theme.Panel,
+    Text = "CIPHER",
+    TextColor3 = Theme.Text,
+    Font = Theme.Font,
+    TextSize = 16,
+    AutoButtonColor = false,
+    ZIndex = 101,
+}, ScreenGui)
+Create("UICorner", {CornerRadius = UDim.new(0, 6)}, MobileToggle)
+Create("UIStroke", {Color = Theme.Border, Thickness = 2}, MobileToggle)
+SafeConnect(MobileToggle.MouseEnter, function() TweenService:Create(MobileToggle, TweenInfo.new(0.2), {BackgroundColor3 = Theme.Header}):Play() end)
+SafeConnect(MobileToggle.MouseLeave, function() TweenService:Create(MobileToggle, TweenInfo.new(0.2), {BackgroundColor3 = Theme.Panel}):Play() end)
+SafeConnect(MobileToggle.Activated, function() Main.Visible = not Main.Visible end)
+
+-- Dragging
+local dragging, dragStart, startPos
+SafeConnect(Header.InputBegan, function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = true
+        dragStart = input.Position
+        startPos = Main.Position
+    end
+end)
+SafeConnect(UserInputService.InputChanged, function(input)
+    if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+        local delta = input.Position - dragStart
+        Main.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+    end
+end)
+SafeConnect(UserInputService.InputEnded, function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        dragging = false
+    end
+end)
+
+-- Content
+local Content = Create("ScrollingFrame", {
+    Position = UDim2.fromOffset(15, 65),
+    Size = UDim2.new(1, -30, 1, -80),
+    BackgroundTransparency = 1,
+    BorderSizePixel = 0,
+    ScrollBarThickness = 3,
+    ScrollBarImageColor3 = Theme.Border,
+    CanvasSize = UDim2.new(0, 0, 0, 800),
+    ZIndex = 11,
+}, Main)
+
+local function CreateHeader(text, y)
+    Create("TextLabel", {
+        Position = UDim2.fromOffset(0, y),
+        Size = UDim2.new(1, 0, 0, 20),
+        BackgroundTransparency = 1,
+        Text = text,
+        TextColor3 = Theme.Accent,
+        TextSize = 12,
+        Font = Theme.FontMono,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        ZIndex = 12,
+    }, Content)
+end
+
+local function CreateToggle(text, y, defaultState, callback)
+    local Row = Create("Frame", {
+        Position = UDim2.fromOffset(0, y),
+        Size = UDim2.new(1, 0, 0, 36),
+        BackgroundColor3 = Theme.Panel,
+        BorderSizePixel = 0,
+        ZIndex = 12,
+    }, Content)
+    Create("UICorner", {CornerRadius = UDim.new(0, 6)}, Row)
+    Create("UIStroke", {Color = Theme.OffBg, Thickness = 1}, Row)
+
+    Create("TextLabel", {
+        Size = UDim2.new(1, -60, 1, 0),
+        Position = UDim2.fromOffset(12, 0),
+        BackgroundTransparency = 1,
+        Text = text,
+        TextColor3 = Theme.Text,
+        TextSize = 13,
+        Font = Theme.Font,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        ZIndex = 13,
+    }, Row)
+
+    local Switch = Create("Frame", {
+        Size = UDim2.fromOffset(40, 20),
+        Position = UDim2.new(1, -50, 0.5, -10),
+        BackgroundColor3 = defaultState and Theme.Accent or Theme.OffBg,
+        ZIndex = 13,
+    }, Row)
+    Create("UICorner", {CornerRadius = UDim.new(1, 0)}, Switch)
+
+    local Circle = Create("Frame", {
+        Size = UDim2.fromOffset(16, 16),
+        Position = UDim2.new(defaultState and 1 or 0, defaultState and -18 or 2, 0.5, -8),
+        BackgroundColor3 = Theme.Text,
+        ZIndex = 14,
+    }, Switch)
+    Create("UICorner", {CornerRadius = UDim.new(1, 0)}, Circle)
+
+    local State = defaultState
+    local function Toggle()
+        State = not State
+        TweenService:Create(Switch, TweenInfo.new(0.2, Enum.EasingStyle.Quad), {BackgroundColor3 = State and Theme.Accent or Theme.OffBg}):Play()
+        TweenService:Create(Circle, TweenInfo.new(0.2, Enum.EasingStyle.Quad), {Position = UDim2.new(State and 1 or 0, State and -18 or 2, 0.5, -8)}):Play()
+        if callback then callback(State) end
+    end
+
+    local Click = Create("TextButton", {Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, Text = "", ZIndex = 15}, Row)
+    SafeConnect(Click.Activated, Toggle)
+end
+
+local function CreateSlider(text, y, min, max, default, callback)
+    local Row = Create("Frame", {
+        Position = UDim2.fromOffset(0, y),
+        Size = UDim2.new(1, 0, 0, 45),
+        BackgroundColor3 = Theme.Panel,
+        BorderSizePixel = 0,
+        ZIndex = 12,
+    }, Content)
+    Create("UICorner", {CornerRadius = UDim.new(0, 6)}, Row)
+
+    local Label = Create("TextLabel", {
+        Size = UDim2.new(1, -60, 0, 20),
+        Position = UDim2.fromOffset(12, 5),
+        BackgroundTransparency = 1,
+        Text = text,
+        TextColor3 = Theme.Text,
+        TextSize = 13,
+        Font = Theme.Font,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        ZIndex = 13,
+    }, Row)
+
+    local ValLabel = Create("TextLabel", {
+        Size = UDim2.fromOffset(40, 20),
+        Position = UDim2.new(1, -50, 0, 5),
+        BackgroundTransparency = 1,
+        Text = tostring(default),
+        TextColor3 = Theme.Accent,
+        TextSize = 12,
+        Font = Theme.FontMono,
+        TextXAlignment = Enum.TextXAlignment.Right,
+        ZIndex = 13,
+    }, Row)
+
+    local Bar = Create("Frame", {
+        Size = UDim2.new(1, -24, 0, 4),
+        Position = UDim2.fromOffset(12, 32),
+        BackgroundColor3 = Theme.OffBg,
+        BorderSizePixel = 0,
+        ZIndex = 13,
+    }, Row)
+    Create("UICorner", {CornerRadius = UDim.new(1, 0)}, Bar)
+
+    local pct = (default - min) / math.max(1, max - min)
+    local Fill = Create("Frame", {
+        Size = UDim2.new(pct, 0, 1, 0),
+        BackgroundColor3 = Theme.Accent,
+        BorderSizePixel = 0,
+        ZIndex = 14,
+    }, Bar)
+    Create("UICorner", {CornerRadius = UDim.new(1, 0)}, Fill)
+
+    local Knob = Create("Frame", {
+        Size = UDim2.fromOffset(10, 14),
+        Position = UDim2.new(pct, -5, 0.5, -7),
+        BackgroundColor3 = Theme.Text,
+        BorderSizePixel = 0,
+        ZIndex = 15,
+    }, Bar)
+    Create("UICorner", {CornerRadius = UDim.new(0, 3)}, Knob)
+
+    local Dragging = false
+    local function Update(x)
+        local p = math.clamp((x - Bar.AbsolutePosition.X) / Bar.AbsoluteSize.X, 0, 1)
+        local val = min + p * (max - min)
+        if max - min >= 10 then
+            val = math.floor(val)
+        else
+            val = math.floor(val * 100) / 100
+        end
+        ValLabel.Text = tostring(val)
+        Fill.Size = UDim2.new(p, 0, 1, 0)
+        Knob.Position = UDim2.new(p, -5, 0.5, -7)
+        if callback then callback(val) end
+    end
+
+    SafeConnect(Bar.InputBegan, function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            Dragging = true
+            Update(input.Position.X)
+        end
+    end)
+    SafeConnect(UserInputService.InputChanged, function(input)
+        if Dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
+            Update(input.Position.X)
+        end
+    end)
+    SafeConnect(UserInputService.InputEnded, function(input)
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            Dragging = false
+        end
+    end)
+end
+
+local function ToggleESP()
+    for p, data in pairs(RenderedPlayers) do
+        local show = Config.ESP_Master and Config.ESP[data.role]
+        data.highlight.Enabled = show and Config.ESPFeatures.Highlight
+        data.billboard.Enabled = show and Config.ESPFeatures.Nametag
+        data.box.Visible = show and Config.ESPFeatures.Box
+        data.dotGui.Enabled = show and Config.ESPFeatures.HeadDot
+    end
+end
+
+-- Build UI
+CreateHeader("AIM ASSIST", 0)
+CreateToggle("Enable Aim Assist", 25, Config.AimAssist, function(v) Config.AimAssist = v end)
+CreateToggle("Silent Aim", 65, Config.SilentAim, function(v) Config.SilentAim = v end)
+CreateToggle("Wallcheck", 105, Config.Wallcheck, function(v) Config.Wallcheck = v end)
+CreateSlider("Detection FOV", 145, 40, 300, Config.FOVSize, function(v)
+    Config.FOVSize = v
+    FOVCircle.Size = UDim2.fromOffset(v * 2, v * 2)
+end)
+CreateSlider("Pull Radius", 195, 10, 150, Config.PullRadius, function(v)
+    Config.PullRadius = v
+    PullCircle.Size = UDim2.fromOffset(v * 2, v * 2)
+end)
+CreateSlider("Assist Strength %", 245, 5, 100, Config.AssistStrength * 100, function(v)
+    Config.AssistStrength = v / 100
+end)
+
+CreateHeader("MISC", 305)
+CreateToggle("Hitbox Expander", 330, Config.Hitbox, function(v) Config.Hitbox = v end)
+CreateSlider("Hitbox Size", 370, 2, 15, Config.HitboxSize, function(v) Config.HitboxSize = v end)
+
+CreateHeader("TASKS", 430)
+CreateToggle("Auto Task", 455, Config.AutoTask, function(v) Config.AutoTask = v end)
+CreateSlider("Task Delay (s)", 495, 1, 20, Config.TaskDelay, function(v) Config.TaskDelay = v end)
+
+CreateHeader("ESP MATRIX", 555)
+CreateToggle("ESP Master", 580, Config.ESP_Master, function(v)
+    Config.ESP_Master = v
+    ToggleESP()
+end)
+CreateToggle("Show Criminal", 620, Config.ESP.Criminal, function(v) Config.ESP.Criminal = v; ToggleESP() end)
+CreateToggle("Show Police", 660, Config.ESP.Police, function(v) Config.ESP.Police = v; ToggleESP() end)
+CreateToggle("Show Civilian", 700, Config.ESP.Civilian, function(v) Config.ESP.Civilian = v; ToggleESP() end)
+CreateToggle("3D Box", 740, Config.ESPFeatures.Box, function(v) Config.ESPFeatures.Box = v; ToggleESP() end)
+CreateToggle("Head Dot", 780, Config.ESPFeatures.HeadDot, function(v) Config.ESPFeatures.HeadDot = v; ToggleESP() end)
+
+-- ESP LOGIC
+local function GetRole(plr)
+    local role = plr:GetAttribute("Role")
+    if role == "Civilian" or role == "Police" or role == "Criminal" then return role end
+    local char = plr.Character
+    if char then
+        local highlight = char:FindFirstChild("SpectatorHighlight")
+        if highlight then
+            local c = highlight.FillColor
+            local key = string.format("%d,%d,%d", math.round(c.R * 255), math.round(c.G * 255), math.round(c.B * 255))
+            if key == "255,50,50" then return "Criminal" end
+            if key == "0,150,255" then return "Police" end
+            if key == "200,200,200" then return "Civilian" end
+        end
+    end
+    return nil
+end
+
+local function RemovePlayer(player)
+    local data = RenderedPlayers[player]
+    if data then
+        pcall(function() data.highlight:Destroy() end)
+        pcall(function() data.billboard:Destroy() end)
+        pcall(function() data.box:Destroy() end)
+        pcall(function() data.dotGui:Destroy() end)
+        RenderedPlayers[player] = nil
+    end
+end
+
+local function CreateESP(player, character)
+    RemovePlayer(player)
+    local role = GetRole(player)
+    if not role then return end
+
+    local root = character:WaitForChild("HumanoidRootPart", 5)
+    local head = character:WaitForChild("Head", 5)
+    if not root or not head then return end
+
+    local show = Config.ESP_Master and Config.ESP[role]
+    local color = RoleColors[role]
+
+    local highlight = Instance.new("Highlight")
+    highlight.Adornee = character
+    highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+    highlight.FillColor = color
+    highlight.OutlineColor = color
+    highlight.FillTransparency = 0.6
+    highlight.Enabled = show and Config.ESPFeatures.Highlight
+    highlight.Parent = character
+
+    local billboard = Instance.new("BillboardGui")
+    billboard.Name = "CipherNametag"
+    billboard.Adornee = root
+    billboard.Size = UDim2.fromOffset(180, 30)
+    billboard.StudsOffset = Vector3.new(0, 4.5, 0)
+    billboard.AlwaysOnTop = true
+    billboard.Enabled = show and Config.ESPFeatures.Nametag
+    billboard.Parent = PlayerGui
+
+    local bg = Instance.new("Frame")
+    bg.Size = UDim2.fromScale(1, 1)
+    bg.BackgroundColor3 = Theme.Bg
+    bg.BackgroundTransparency = 0.3
+    bg.BorderSizePixel = 0
+    bg.Parent = billboard
+    Create("UICorner", {CornerRadius = UDim.new(0, 4)}, bg)
+    Create("UIStroke", {Color = color, Thickness = 1, Transparency = 0.2}, bg)
+
+    local text = Instance.new("TextLabel")
+    text.Size = UDim2.fromScale(1, 1)
+    text.BackgroundTransparency = 1
+    text.TextColor3 = color
+    text.TextStrokeTransparency = 0.5
+    text.TextSize = 11
+    text.Font = Theme.Font
+    text.Text = string.format("%s :: %s", player.DisplayName, role:upper())
+    text.Parent = bg
+
+    -- Real 3D box: a BoxHandleAdornment wraps the character and turns with them.
+    local box = Instance.new("BoxHandleAdornment")
+    box.Name = "CipherBox"
+    box.Adornee = character
+    box.AlwaysOnTop = true
+    box.ZIndex = 1
+    box.Color3 = color
+    box.Transparency = 0.35
+    box.Size = character:GetExtentsSize()
+    box.Visible = show and Config.ESPFeatures.Box
+    box.Parent = character
+
+    -- Head dot: a small billboard circle pinned to the head, always facing the camera.
+    local dotGui = Instance.new("BillboardGui")
+    dotGui.Name = "CipherHeadDot"
+    dotGui.Adornee = head
+    dotGui.Size = UDim2.fromOffset(8, 8)
+    dotGui.AlwaysOnTop = true
+    dotGui.Enabled = show and Config.ESPFeatures.HeadDot
+    dotGui.Parent = PlayerGui
+
+    local dot = Instance.new("Frame")
+    dot.Size = UDim2.fromScale(1, 1)
+    dot.BackgroundColor3 = color
+    dot.BorderSizePixel = 0
+    dot.Parent = dotGui
+    Create("UICorner", {CornerRadius = UDim.new(1, 0)}, dot)
+    Create("UIStroke", {Color = Color3.new(0, 0, 0), Thickness = 1, Transparency = 0.2}, dot)
+
+    RenderedPlayers[player] = {
+        highlight = highlight,
+        billboard = billboard,
+        text = text,
+        box = box,
+        dotGui = dotGui,
+        root = root,
+        head = head,
+        role = role,
+    }
+end
+
+local function SetupPlayer(plr)
+    if plr == LocalPlayer then return end
+    SafeConnect(plr.CharacterAdded, function(char)
+        task.wait(1)
+        CreateESP(plr, char)
+    end)
+    SafeConnect(plr:GetAttributeChangedSignal("Role"), function()
+        if plr.Character then
+            CreateESP(plr, plr.Character)
+        end
+    end)
+    SafeConnect(plr.CharacterRemoving, function()
+        RemovePlayer(plr)
+    end)
+    if plr.Character then
+        task.spawn(CreateESP, plr, plr.Character)
+    end
+end
+
+for _, plr in ipairs(Players:GetPlayers()) do
+    SetupPlayer(plr)
+end
+SafeConnect(Players.PlayerAdded, SetupPlayer)
+SafeConnect(Players.PlayerRemoving, RemovePlayer)
+
+-- HITBOX LOGIC
+local function UpdateHitboxes()
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer and plr.Character then
+            local role = GetRole(plr)
+            local boxColor = role and RoleColors[role] or Color3.fromRGB(255, 255, 255)
+
+            local head = plr.Character:FindFirstChild("Head")
+            local root = plr.Character:FindFirstChild("HumanoidRootPart")
+
+            if head then
+                if Config.Hitbox then
+                    pcall(function()
+                        head.Size = Vector3.new(Config.HitboxSize, Config.HitboxSize, Config.HitboxSize)
+                        head.Transparency = 1
+                        head.CanCollide = false
+                    end)
+                    if not Hitboxes[head] then
+                        local hbox = Instance.new("SelectionBox")
+                        hbox.Adornee = head
+                        hbox.LineThickness = 0.05
+                        hbox.Parent = head
+                        Hitboxes[head] = hbox
+                    end
+                    Hitboxes[head].Color3 = boxColor
+                else
+                    pcall(function()
+                        head.Size = Vector3.new(2, 1, 1)
+                        head.Transparency = 0
+                        head.CanCollide = true
+                    end)
+                    if Hitboxes[head] then Hitboxes[head]:Destroy(); Hitboxes[head] = nil end
+                end
+            end
+
+            if root then
+                if Config.Hitbox then
+                    pcall(function()
+                        root.Size = Vector3.new(Config.HitboxSize, Config.HitboxSize, Config.HitboxSize)
+                        root.Transparency = 1
+                        root.CanCollide = false
+                    end)
+                    if not Hitboxes[root] then
+                        local hbox = Instance.new("SelectionBox")
+                        hbox.Adornee = root
+                        hbox.LineThickness = 0.05
+                        hbox.Parent = root
+                        Hitboxes[root] = hbox
+                    end
+                    Hitboxes[root].Color3 = boxColor
+                else
+                    pcall(function()
+                        root.Size = Vector3.new(2, 2, 1)
+                        root.Transparency = 1
+                        root.CanCollide = false
+                    end)
+                    if Hitboxes[root] then Hitboxes[root]:Destroy(); Hitboxes[root] = nil end
+                end
+            end
+
+            -- Refresh the 3D box size, since ragdolling or armor pieces can change the character's extents.
+            local data = RenderedPlayers[plr]
+            if data and data.box then
+                pcall(function()
+                    data.box.Size = plr.Character:GetExtentsSize()
+                end)
+            end
+        end
+    end
+end
+
+-- AIM LOGIC
+local function IsVisible(part)
+    if not part or not part.Parent then return false end
+    local cam = Workspace.CurrentCamera
+    if not cam then return false end
+    local origin = cam.CFrame.Position
+    local dir = part.Position - origin
+    local filter = {cam, LocalPlayer.Character}
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = filter
+    local result = Workspace:Raycast(origin, dir, params)
+    if not result then return true end
+    if result.Instance == part or result.Instance:IsDescendantOf(part.Parent) then return true end
+    return false
+end
+
+-- Nearest opposite-role head inside the detection FOV. Returns the head part and its screen
+-- distance from the crosshair (center of the viewport), or nil if nothing qualifies.
+local function GetTarget()
+    if not Workspace.CurrentCamera then return nil end
+    local myRole = GetRole(LocalPlayer)
+    local targetRole = OppositeRoles[myRole]
+    if not targetRole then return nil end
+
+    local center = Vector2.new(Workspace.CurrentCamera.ViewportSize.X / 2, Workspace.CurrentCamera.ViewportSize.Y / 2)
+    local best, bestDist = nil, math.huge
+
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer and GetRole(plr) == targetRole then
+            local char = plr.Character
+            if char then
+                local hum = char:FindFirstChildOfClass("Humanoid")
+                local head = char:FindFirstChild("Head")
+                if hum and hum.Health > 0 and head then
+                    local screenPos, onScreen = Workspace.CurrentCamera:WorldToViewportPoint(head.Position)
+                    if onScreen and screenPos.Z > 0 then
+                        local dist = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
+                        if dist <= Config.FOVSize and dist < bestDist then
+                            if not Config.Wallcheck or IsVisible(head) then
+                                bestDist = dist
+                                best = head
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return best, bestDist
+end
+
+task.spawn(function()
+    while ScreenGui.Parent do
+        task.wait(0.05)
+        if Config.SilentAim then
+            Shared.Target = (GetTarget())
+        else
+            Shared.Target = nil
+        end
+    end
+    Shared.Target = nil
+end)
+
+-- SILENT AIM HOOKS. Installed once per game session; they read Shared, so re-running the script is safe.
+-- This game's gun engine computes each shot as workspace:Raycast(muzzle, direction * 1000, params) in
+-- Client_GunEngine (read from its decompiled source, lines ~3345-3364: it loops up to 5 times with an
+-- Exclude filter and the default collision group) and sends the result to the server in the Shoot
+-- remote, so the namecall hook re-aims exactly those rays. The Mouse hook stays for games that read
+-- mouse.Hit instead.
+if hookmetamethod and checkcaller and not genv.CipherHooked then
+    genv.CipherHooked = true
+
+    local oldIndex
+    oldIndex = hookmetamethod(game, "__index", newcclosure(function(self, key)
+        local cfg, target = Shared.Config, Shared.Target
+        if self == Mouse and cfg and cfg.SilentAim and target and target.Parent and not checkcaller() then
+            local cam = Workspace.CurrentCamera
+            if cam then
+                if key == "Hit" then
+                    return CFrame.lookAt(cam.CFrame.Position, target.Position)
+                elseif key == "UnitRay" then
+                    local dir = target.Position - cam.CFrame.Position
+                    return Ray.new(cam.CFrame.Position, dir.Unit)
+                elseif key == "Target" then
+                    return target
+                end
+            end
+        end
+        return oldIndex(self, key)
+    end))
+
+    if getnamecallmethod then
+        local oldNamecall
+        oldNamecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+            if self == Workspace and getnamecallmethod() == "Raycast" then
+                local cfg, target = Shared.Config, Shared.Target
+                if cfg and cfg.SilentAim and target and target.Parent and not checkcaller() then
+                    local origin, direction, params = ...
+                    if typeof(origin) == "Vector3" and typeof(direction) == "Vector3" and typeof(params) == "RaycastParams"
+                        and params.CollisionGroup == "Default" and math.abs(direction.Magnitude - 1000) < 0.5 then
+                        local caller = getcallingscript and getcallingscript()
+                        if not caller or caller.Name == "Client_GunEngine" then
+                            local aim = target.Position - origin
+                            if aim.Magnitude > 0.1 then
+                                return oldNamecall(self, origin, aim.Unit * 1000, params)
+                            end
+                        end
+                    end
+                end
+            end
+            return oldNamecall(self, ...)
+        end))
+    end
+end
+
+-- AUTO TASK. The server starts a task with StartMinigame(name, id); the client finishes it by firing
+-- CompleteMinigame(id). Walk up to a task as normal, this fires the completion after the delay.
+do
+    local Remotes = ReplicatedStorage:FindFirstChild("Remotes")
+    local RoundEngine = Remotes and Remotes:FindFirstChild("R_RoundEngine")
+    local StartMinigame = RoundEngine and RoundEngine:FindFirstChild("StartMinigame")
+    local CompleteMinigame = RoundEngine and RoundEngine:FindFirstChild("CompleteMinigame")
+    if StartMinigame and CompleteMinigame then
+        SafeConnect(StartMinigame.OnClientEvent, function(name, id)
+            if not Config.AutoTask then return end
+            task.delay(Config.TaskDelay, function()
+                if not Config.AutoTask then return end
+                CompleteMinigame:FireServer(id)
+                print(string.format("[Cipher] auto task sent completion for %s", tostring(name)))
+            end)
+        end)
+    else
+        warn("[Cipher] StartMinigame / CompleteMinigame not found, Auto Task is unavailable")
+    end
+end
+
+SafeConnect(UserInputService.InputBegan, function(input, gp)
+    if gp then return end
+    if input.UserInputType == Enum.UserInputType.MouseButton2 or input.UserInputType == Enum.UserInputType.Touch then
+        isRightClickDown = true
+    end
+    if not gp and input.KeyCode == Enum.KeyCode.K then
+        Main.Visible = not Main.Visible
+    end
+end)
+SafeConnect(UserInputService.InputEnded, function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton2 or input.UserInputType == Enum.UserInputType.Touch then
+        isRightClickDown = false
+    end
+end)
+SafeConnect(UserInputService.WindowFocusReleased, function()
+    isRightClickDown = false
+end)
+
+RunService:BindToRenderStep("CipherAim", Enum.RenderPriority.Camera.Value + 1, function(dt)
+    pcall(function()
+        if not Workspace.CurrentCamera then return end
+
+        if FOVCircle and FOVCircle.Parent then
+            FOVCircle.Visible = Config.FOV
+        end
+        if PullCircle and PullCircle.Parent then
+            PullCircle.Visible = Config.FOV
+        end
+
+        if Config.AimAssist and isRightClickDown then
+            local target, screenDist = GetTarget()
+            if target and screenDist and screenDist <= Config.PullRadius then
+                -- Pull factor: 1 at dead center of PullRadius, 0 at its edge. Scaled by AssistStrength
+                -- so this nudges the view, it never jumps straight to the head.
+                local pullFactor = (1 - screenDist / Config.PullRadius) * Config.AssistStrength
+                if pullFactor > 0 then
+                    local cam = Workspace.CurrentCamera
+                    local targetCF = CFrame.lookAt(cam.CFrame.Position, target.Position)
+                    local alpha = (1 - math.exp(-Config.Smoothness * dt)) * pullFactor
+                    cam.CFrame = cam.CFrame:Lerp(targetCF, alpha)
+                end
+            end
+        end
+    end)
+end)
+
+-- Distance Loop
+task.spawn(function()
+    while ScreenGui.Parent do
+        task.wait(0.1)
+        if LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart") then
+            local myRoot = LocalPlayer.Character.HumanoidRootPart
+            for plr, data in pairs(RenderedPlayers) do
+                if plr.Character and plr.Character:FindFirstChild("HumanoidRootPart") and plr.Character:FindFirstChild("Head") then
+                    local hum = plr.Character:FindFirstChildOfClass("Humanoid")
+                    if hum and hum.Health > 0 then
+                        local dist = math.floor((plr.Character.HumanoidRootPart.Position - myRoot.Position).Magnitude)
+                        data.text.Text = string.format("%s :: %s [%d studs]", plr.DisplayName, data.role:upper(), dist)
+                    end
+                end
+            end
+        end
+    end
+end)
+
+-- Hitbox + Box Loop
+task.spawn(function()
+    while ScreenGui.Parent do
+        task.wait(0.5)
+        pcall(UpdateHitboxes)
+    end
+end)
+
+print("CIPHER v0.4 LOADED :: Premium UI Edition")
